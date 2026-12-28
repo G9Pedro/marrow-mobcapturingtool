@@ -1,0 +1,352 @@
+namespace mobcapturingtool
+
+// SimHost tests: a mob is always in exactly one place, in the world or in a tool.
+
+const ME: u32 = 7u32
+const COW: str = "minecraft:cow"
+const COW_NBT: str = "{id:\"minecraft:cow\",Health:7.5f,CustomName:\"Bess, {sleeping_pos:\",Motion:[0.0d,0.0d,0.0d],Items:[{Slot:0b,id:\"minecraft:saddle\",count:1}]}"
+/// What is kept of it: position, motion and the like are left out, by the game and by SimHost.
+const COW_KEPT: str = "{id:\"minecraft:cow\",Health:7.5f,CustomName:\"Bess, {sleeping_pos:\",Items:[{Slot:0b,id:\"minecraft:saddle\",count:1}]}"
+
+priv fn mob(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str, snbt: str) -> ai.EntityId {
+    let e: ai.EntityId = marrow.sim_add_entity(s, id, 0i32, marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: 4.5f64 }, 0.45f32, 1.4f32, 10.0f32)
+    marrow.sim_set_entity_flags(s, e, marrow.ENTITY_FLAG_LIVING)
+    marrow.sim_set_entity_nbt(s, e, snbt)
+    e
+}
+
+priv fn world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s = marrow.sim_new()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        marrow.sim_set_chunk_loaded_locked(mut st, 0i32, 0i32, 0i32, true)
+    })
+    let _ = marrow.sim_add_player(s, ME, 0i32, marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: 6.5f64 })
+    mode(s, 0u8)
+    marrow.sim_set_player_selected_slot(s, ME.to_u64(), 0u32)
+    provide { marrow.SimHost(s) } {
+        reset_state()
+    }
+    give(s, 0u16, 0u32)
+    s
+}
+
+priv fn mode(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, game_mode: u8) {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.health = 20.0f32
+    v.max_health = 20.0f32
+    v.game_mode = game_mode
+    marrow.sim_set_player_vitals(s, ME, .Some(v))
+}
+
+priv fn give(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16, meta: u32) {
+    provide { marrow.SimHost(s) } {
+        assert marrow.WorldWrite.set_player_slot(ME, slot, marrow.StackHandle { key: resource.key_from_bits(tool_hash()), amount: 1i64, aux_val: meta.to_u64() })
+    }
+}
+
+priv fn meta_in(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16) -> u32 {
+    provide { marrow.SimHost(s) } {
+        let g: marrow.StackHandle = marrow.WorldRead.player_slot_get(ME, slot)
+        assert !marrow.stack_handle_is_empty(g) && g.amount == 1i64 && g.key.bits == tool_hash()
+        (g.aux_val & 0xFFFF_FFFFu64).to_u32()
+    }
+}
+
+/// The data in the tool of `slot`, empty when the tool is empty.
+priv fn held_data(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, slot: u16) -> str {
+    let meta: u32 = meta_in(s, slot)
+    provide { marrow.SimHost(s) } {
+        match caught(meta) {
+            .Some(c) => {
+                let t: str = std.text.from_utf8_slice(c.data.view_of()) catch { std.Malformed { .. } => "?" }
+                t.clone()
+            },
+            .None => "",
+        }
+    }
+}
+
+priv fn alive(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, e: ai.EntityId) -> bool {
+    provide { marrow.SimHost(s) } {
+        marrow.WorldRead.entity_get(e).is_some()
+    }
+}
+
+priv fn released(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 { st.world_ops.spawned_nbt.len() })
+}
+
+/// Right click on a mob; true when the click was used up.
+priv fn click(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, hand: u8, e: ai.EntityId, type_id: str) -> bool {
+    let meta: u32 = meta_in(s, if hand == 1u8 { 40u16 } else { 0u16 })
+    marrow.sim_set_entity_interact_event(s, .Some(marrow.EntityInteractEvent {
+        kind: 0u8
+        hand: hand
+        flags: 0u32
+        dim: 0i32
+        player_id: ME
+        target_id: e
+        target_type_hash: std.hash.xxh64(type_id, 0u64)
+        item_hash: tool_hash()
+        item_meta_id: meta
+        item_count: 1i32
+        hit_pos: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    }))
+    marrow.sim_set_event_cancelled(s, false)
+    provide { marrow.SimHost(s) } {
+        on_entity_interact()
+    }
+    marrow.sim_event_cancelled(s)
+}
+
+/// Right click on the top of the block under the mob's place.
+priv fn use_tool(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.x = 4i32
+    ev.y = 63i32
+    ev.z = 4i32
+    ev.player_id = ME
+    ev.hand = 0u8
+    ev.face = 1u8
+    ev.item_hash = tool_hash()
+    marrow.sim_set_event_context(s, ev)
+    provide { marrow.SimHost(s) } {
+        on_item_action()
+    }
+}
+
+priv fn without_sleep(text: str) -> str {
+    match inspect(text) {
+        .Ok(saved) => {
+            let t: str = std.text.from_utf8_slice(saved.data.view_of()) catch { std.Malformed { .. } => "?" }
+            t.clone()
+        },
+        .Err(_) => "refused",
+    }
+}
+
+test "a mob is in the world or in the tool" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let cow: ai.EntityId = mob(s, COW, COW_NBT)
+    assert click(s, 0u8, cow, COW)
+    assert !alive(s, cow)
+    assert held_data(s, 0u16) == COW_KEPT
+    // A full tool takes nothing more, and the click is still used up.
+    let other: ai.EntityId = mob(s, COW, "{id:\"minecraft:cow\",Health:1.0f}")
+    assert click(s, 0u8, other, COW)
+    assert alive(s, other)
+    assert held_data(s, 0u16) == COW_KEPT
+    marrow.sim_set_event_cancelled(s, false)
+    use_tool(s)
+    assert marrow.sim_event_cancelled(s)
+    assert released(s) == 1u64
+    assert held_data(s, 0u16) == ""
+    let exact: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        st.world_ops.spawned_nbt[0u64].snbt == COW_KEPT && st.world_ops.spawned_nbt[0u64].pos.y == 64.0f64
+    })
+    assert exact
+    // Nothing more comes out of the empty tool.
+    use_tool(s)
+    assert released(s) == 1u64
+    // And it can be used again.
+    assert click(s, 0u8, other, COW)
+    assert !alive(s, other)
+    assert held_data(s, 0u16) == "{id:\"minecraft:cow\",Health:1.0f}"
+}
+
+test "the off hand tool is the one that fills" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    give(s, 40u16, 0u32)
+    let cow: ai.EntityId = mob(s, COW, COW_NBT)
+    assert click(s, 1u8, cow, COW)
+    assert !alive(s, cow)
+    assert held_data(s, 40u16) == COW_KEPT
+    assert held_data(s, 0u16) == ""
+}
+
+test "what cannot be kept is left alone" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let long: Vec<u8> = Vec.filled<u8>(64500u64, 'a')
+    let filler: str = std.text.from_utf8_slice(long.view_of()) catch { std.Malformed { .. } => "" }
+    let huge: ai.EntityId = mob(s, COW, "{id:\"minecraft:cow\",CustomName:\"$filler\"}")
+    assert click(s, 0u8, huge, COW)
+    assert alive(s, huge)
+    assert held_data(s, 0u16) == ""
+    assert marrow.sim_player_messages(s).len() == 1u64
+    // Without saved data there is nothing to keep.
+    let bare: ai.EntityId = mob(s, COW, "")
+    assert click(s, 0u8, bare, COW)
+    assert alive(s, bare)
+    // The dragon is on the default list, a whole mod can be listed too.
+    let dragon: ai.EntityId = mob(s, "minecraft:ender_dragon", "{id:\"minecraft:ender_dragon\"}")
+    assert click(s, 0u8, dragon, "minecraft:ender_dragon")
+    assert alive(s, dragon)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set(CFG_MODS, "other, minecraft")
+        on_config_reload()
+    }
+    let cow: ai.EntityId = mob(s, COW, COW_NBT)
+    assert click(s, 0u8, cow, COW)
+    assert alive(s, cow)
+    assert held_data(s, 0u16) == ""
+}
+
+test "players spectators and dead mobs are not taken" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let someone: ai.EntityId = mob(s, "minecraft:player", "{id:\"minecraft:player\"}")
+    assert !click(s, 0u8, someone, "minecraft:player")
+    assert alive(s, someone)
+    let cow: ai.EntityId = mob(s, COW, COW_NBT)
+    mode(s, 3u8)
+    assert !click(s, 0u8, cow, COW)
+    assert alive(s, cow)
+    mode(s, 0u8)
+    marrow.sim_set_entity_flags(s, cow, marrow.ENTITY_FLAG_LIVING | marrow.ENTITY_FLAG_DEAD)
+    let _ = click(s, 0u8, cow, COW)
+    assert held_data(s, 0u16) == ""
+}
+
+test "a protected place and a turned off dispenser keep their mobs" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let cow: ai.EntityId = mob(s, COW, COW_NBT)
+    marrow.sim_set_player_may_interact(s, ME, 0i32, 4i32, 64i32, 4i32, false)
+    assert click(s, 0u8, cow, COW)
+    assert alive(s, cow)
+    assert held_data(s, 0u16) == ""
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set(CFG_DISPENSER, "false")
+        on_config_reload()
+    }
+    let ev: marrow.DispenseEvent = marrow.DispenseEvent {
+        dim: 0i32, x: 4i32, y: 64i32, z: 3i32, facing: 3u8, slot: 0u8,
+        item_hash: tool_hash(), meta_id: 0u32, count: 1u32, is_dropper: false,
+    }
+    let _a: marrow.DispenseEvent = marrow.sim_dispense(s, ev)
+    provide { marrow.SimHost(s) } {
+        on_dispense(ev)
+    }
+    assert alive(s, cow)
+}
+
+test "a release the host refuses keeps the mob" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    // The sim host refuses to spawn this id, as the real one does.
+    let odd: str = "minecraft:command_block_minecart"
+    let cart: ai.EntityId = mob(s, odd, "{id:\"minecraft:command_block_minecart\"}")
+    assert click(s, 0u8, cart, odd)
+    assert !alive(s, cart)
+    use_tool(s)
+    assert released(s) == 0u64
+    assert held_data(s, 0u16) == "{id:\"minecraft:command_block_minecart\"}"
+}
+
+test "a dispenser takes and lets out one mob" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let cow: ai.EntityId = mob(s, COW, COW_NBT)
+    // Facing south from z = 3, the block in front holds the cow.
+    let ev: marrow.DispenseEvent = marrow.DispenseEvent {
+        dim: 0i32, x: 4i32, y: 64i32, z: 3i32, facing: 3u8, slot: 0u8,
+        item_hash: tool_hash(), meta_id: 0u32, count: 1u32, is_dropper: false,
+    }
+    let _a: marrow.DispenseEvent = marrow.sim_dispense(s, ev)
+    provide { marrow.SimHost(s) } {
+        on_dispense(ev)
+    }
+    assert !alive(s, cow)
+    let filled: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(s, |mut st: marrow.SimState| -> u32 {
+        if st.wearables.dispense_result is .Some(r) { r.1 } else { 0u32 }
+    })
+    provide { marrow.SimHost(s) } {
+        assert caught(filled).is_some()
+    }
+    // A second dispenser cannot take the same mob.
+    provide { marrow.SimHost(s) } {
+        assert prepare(cow, 0u32, 0u32).is_none()
+    }
+    let again: marrow.DispenseEvent = marrow.DispenseEvent {
+        dim: 0i32, x: 4i32, y: 64i32, z: 3i32, facing: 3u8, slot: 0u8,
+        item_hash: tool_hash(), meta_id: filled, count: 1u32, is_dropper: false,
+    }
+    let _b: marrow.DispenseEvent = marrow.sim_dispense(s, again)
+    provide { marrow.SimHost(s) } {
+        on_dispense(again)
+    }
+    assert released(s) == 1u64
+    let two_out: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s, |mut st: marrow.SimState| -> bool {
+        st.world_ops.spawned_nbt[0u64].pos.z == 5.5f64
+    })
+    assert two_out
+}
+
+test "a mob that nearly fills the item is kept whole" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    let long: Vec<u8> = Vec.filled<u8>(63900u64, 'a')
+    let filler: str = std.text.from_utf8_slice(long.view_of()) catch { std.Malformed { .. } => "" }
+    let snbt: str = "{id:\"minecraft:cow\",CustomName:\"$filler\"}"
+    let big: ai.EntityId = mob(s, COW, snbt)
+    assert click(s, 0u8, big, COW)
+    assert !alive(s, big)
+    assert held_data(s, 0u16) == snbt
+    use_tool(s)
+    assert released(s) == 1u64
+}
+
+test "saved data is read carefully" {
+    assert without_sleep("{sleeping_pos:[I;1,2,3],id:\"a:b\"}") == "{id:\"a:b\"}"
+    assert without_sleep("{id:\"a:b\",sleeping_pos:[I;1,2,3],x:1}") == "{id:\"a:b\",x:1}"
+    assert without_sleep("{id:\"a:b\",sleeping_pos:[I;1,2,3]}") == "{id:\"a:b\"}"
+    assert without_sleep("{id:\"a:b\",n:\"q\\\"}\",c:{sleeping_pos:1}}") == "{id:\"a:b\",n:\"q\\\"}\",c:{sleeping_pos:1}}"
+    assert without_sleep("{id:\"a:b\",x:NaNd}") == "refused"
+    assert without_sleep("{id:\"a:b\",x:[0.0d,Infinityd]}") == "refused"
+    assert without_sleep("{id:\"a:b\",x:{") == "refused"
+    assert without_sleep("{x:1}") == "refused"
+    // One tag more than the host reads.
+    let many: Vec<u8> = Vec.new<u8>()
+    for i in 0u64..8200u64 {
+        many.push('1')
+        many.push(',')
+    }
+    let body: str = std.text.from_utf8_slice(many.view_of()) catch { std.Malformed { .. } => "" }
+    assert without_sleep("{id:\"a:b\",x:[${body}1]}") == "refused"
+    let deep: str = "{id:\"a:b\",x:[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+    assert without_sleep(deep) == "refused"
+}
+
+test "predicates and lists" {
+    assert listed("minecraft:ender_dragon, a:b", "a:b")
+    assert !listed("minecraft:ender_dragon", "minecraft:ender")
+    assert predicate("{\"type\":\"mobcapturingtool:true\"}") == Verdict.Allow
+    assert predicate("{\"type\":\"mobcapturingtool:false\"}") == Verdict.Deny
+    assert predicate("{\"type\":\"mobcapturingtool:not\",\"predicate\":{\"type\":\"mobcapturingtool:false\"}}") == Verdict.Allow
+    assert predicate("{\"predicate\":{\"type\":\"mobcapturingtool:check_tag\"},\"type\":\"mobcapturingtool:not\"}") == Verdict.NotTag
+    assert predicate("{}") == Verdict.Tag
+    assert health_text(20.0f32) == "20.0" && health_text(7.55f32) == "7.6"
+    assert name_key("minecraft:cow") == "entity.minecraft.cow"
+}
+
+test "a mob that just died is not taken" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    // Another hit killed it this tick: the dead flag is a tick old, the saved health is not.
+    let dead: str = "{id:\"minecraft:cow\",Health:0.0f,Items:[{Slot:0b,id:\"minecraft:saddle\",count:1}]}"
+    let cow: ai.EntityId = mob(s, COW, dead)
+    assert click(s, 0u8, cow, COW)
+    assert alive(s, cow)
+    assert held_data(s, 0u16) == ""
+    provide { marrow.SimHost(s) } {
+        assert prepare(cow, 0u32, 0u32).is_none()
+    }
+    // Only the mob's own health counts, not one deeper in its data.
+    let kept: str = "{id:\"minecraft:cow\",Health:0.5f,data:{Health:0.0f}}"
+    let other: ai.EntityId = mob(s, COW, kept)
+    assert click(s, 0u8, other, COW)
+    assert !alive(s, other)
+}

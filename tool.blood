@@ -1,0 +1,178 @@
+namespace mobcapturingtool
+
+// The tool item and what it holds. A caught mob is kept in the item's `custom_data`, so it goes
+// wherever the item goes and there is never a second copy of it anywhere else.
+
+pub const TOOL_ID: str = "mobcapturingtool:mob_capturing_tool"
+const NAME_KEY: str = "item.mobcapturingtool.mob_capturing_tool"
+const ROOT: str = "mobcapturingtool"
+/// Most bytes of one item's component patch, with room under the 65256 the host keeps.
+const PATCH_MAX: u64 = 65000u64
+const READ_MAX: u64 = 70000u64
+
+pub fn tool_hash() -> u64 {
+    std.hash.xxh64(TOOL_ID, 0u64)
+}
+
+/// The mob inside one tool.
+pub struct Caught {
+    /// Entity id, such as `minecraft:cow`.
+    pub id: str
+    /// Health when caught.
+    pub health: f32
+    /// The entity as SNBT.
+    pub data: Vec<u8>
+}
+
+priv fn custom_patch(c: Option<Caught>) -> Vec<u8> {
+    let patch: component.ComponentPatch = component.ComponentPatch.new()
+    if c is .Some(held) {
+        let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+        let root: u32 = doc.root
+        let own: u32 = nbt.NbtDoc.new_compound(mut doc)
+        let _a: bool = nbt.NbtDoc.put_child(mut doc, root, ROOT, own)
+        let _b: u32 = nbt.NbtDoc.put_string(mut doc, own, "id", held.id)
+        let _c: u32 = nbt.NbtDoc.put_float(mut doc, own, "health", held.health)
+        let _d: u32 = nbt.NbtDoc.put_byte_array(mut doc, own, "data", held.data.view_of())
+        let raw: Vec<u8> = nbt.encode_nbt(doc)
+        component.ComponentPatch.set_key(mut patch, component.KEY_CUSTOM_DATA, raw.view_of())
+    } else {
+        component.ComponentPatch.remove_key(mut patch, component.KEY_CUSTOM_DATA)
+    }
+    component.encode_patch(patch)
+}
+
+/// The mob in the stack with the components `meta`, `.None` for an empty tool.
+pub fn caught(meta: u32) -> Option<Caught> needs { marrow.WorldRead } {
+    if meta == 0u32 || meta == marrow.META_ID_INVALID {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(READ_MAX, 0u8)
+    let key: u64 = component.component_key_hash(component.KEY_CUSTOM_DATA)
+    let n: i64 = marrow.WorldRead.component_read(meta, key, mut buf.view_of_mut())
+    if n <= 0i64 || n.to_u64() > READ_MAX {
+        return .None
+    }
+    let doc: nbt.NbtDoc = nbt.decode_nbt(buf.view_of()[0u64..n.to_u64()], 8u32, 64u32) catch { _ => return .None }
+    let .Some(own) = nbt.NbtDoc.get_field(doc, doc.root, ROOT) else { return .None }
+    let .Some(id_node) = nbt.NbtDoc.get_field(doc, own, "id") else { return .None }
+    let .Some(data_node) = nbt.NbtDoc.get_field(doc, own, "data") else { return .None }
+    let .Some(id) = nbt.NbtDoc.as_str(doc, id_node) else { return .None }
+    let .Some(bytes) = nbt.NbtDoc.as_bytes(doc, data_node) else { return .None }
+    let health: f32 = if nbt.NbtDoc.get_field(doc, own, "health") is .Some(h) {
+        nbt.NbtDoc.as_f32(doc, h) ?? 0.0f32
+    } else {
+        0.0f32
+    }
+    let data: Vec<u8> = Vec.new<u8>()
+    for i in 0u64..bytes.len() {
+        data.push(bytes[i])
+    }
+    .Some(Caught { id: id.clone(), health: health, data: move data })
+}
+
+/// `minecraft:pig` as `entity.minecraft.pig`.
+pub fn name_key(id: str) -> str {
+    let dotted: str = id.replace(":", ".").replace("/", ".")
+    "entity.$dotted"
+}
+
+/// A health as upstream prints it, with one place after the point.
+pub fn health_text(health: f32) -> str {
+    let tenths: u64 = if health > 0.0f32 && health < 1.0e9f32 { (health * 10.0f32 + 0.5f32).to_u64() } else { 0u64 }
+    "${tenths / 10u64}.${tenths % 10u64}"
+}
+
+priv fn tooltip_line(key: str, value: str) -> str {
+    "{\"translate\":\"$key\",\"italic\":false,\"color\":\"gray\",\"with\":[{\"text\":\"$value\",\"color\":\"aqua\"}]}"
+}
+
+/// Whether the host can make a stack of the tool with these components. A slot write whose stack
+/// cannot be built does nothing, which after the mob is gone, or back out, would lose or copy it.
+priv fn buildable(meta: u32) -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.item_details_for(tool_hash(), meta).is_some()
+}
+
+/// The components of a tool with `c` inside, on top of `base`. `.None` when the host does not
+/// keep exactly this data, in which case the mob must not be touched.
+pub fn filled_meta(base: u32, c: Caught) -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let id: str = c.id.clone()
+    let key: str = name_key(id)
+    let name: str = "{\"translate\":\"$NAME_KEY\",\"extra\":[{\"text\":\" (\"},{\"translate\":\"$key\"},{\"text\":\")\"}]}"
+    let first: str = tooltip_line("tooltip.mobcapturingtool.captured_entity", id)
+    let second: str = tooltip_line("tooltip.mobcapturingtool.captured_entity.health", health_text(c.health))
+    let colors: (i32, i32) = egg_colors(id)
+    let looks: str = "{\"minecraft:max_stack_size\":1,\"minecraft:item_name\":$name,\"minecraft:lore\":[$first,$second],\"minecraft:custom_model_data\":{\"colors\":[${colors.0},${colors.1}]}}"
+    let dressed: u32 = marrow.WorldWrite.component_intern_snbt(base, marrow.SNBT_ITEM_COMPONENTS, looks)
+    if dressed == 0u32 || dressed == marrow.META_ID_INVALID {
+        return .None
+    }
+    let want: Vec<u8> = Vec.new<u8>()
+    for i in 0u64..c.data.len() {
+        want.push(c.data[i])
+    }
+    let patch: Vec<u8> = custom_patch(.Some(Caught { id: id.clone(), health: c.health, data: move want }))
+    if patch.len() > PATCH_MAX {
+        return .None
+    }
+    let meta: u32 = marrow.WorldWrite.component_merge(dressed, patch.view_of())
+    if meta == 0u32 || meta == marrow.META_ID_INVALID {
+        return .None
+    }
+    // The mob is removed on the strength of this read.
+    let .Some(back) = caught(meta) else { return .None }
+    if back.id != id || !std.bytes.eq(back.data.view_of(), c.data.view_of()) {
+        return .None
+    }
+    let probe: [u8; 4] = [0u8; 4]
+    let whole: i64 = marrow.WorldRead.component_export(meta, mut probe)
+    if whole <= 0i64 || whole.to_u64() > PATCH_MAX || !buildable(meta) {
+        return .None
+    }
+    .Some(meta)
+}
+
+/// The components of `filled` with the mob taken out. Anything else on the item stays.
+pub fn emptied_meta(filled: u32) -> Option<u32> needs { marrow.WorldRead, marrow.WorldWrite } {
+    let patch: Vec<u8> = custom_patch(.None)
+    let bare: u32 = marrow.WorldWrite.component_merge(filled, patch.view_of())
+    if bare == marrow.META_ID_INVALID {
+        return .None
+    }
+    let looks: str = "{\"minecraft:max_stack_size\":1,\"!minecraft:lore\":{},\"!minecraft:custom_model_data\":{},\"minecraft:item_name\":{\"translate\":\"$NAME_KEY\"}}"
+    let meta: u32 = marrow.WorldWrite.component_intern_snbt(bare, marrow.SNBT_ITEM_COMPONENTS, looks)
+    if meta == marrow.META_ID_INVALID || caught(meta).is_some() || !buildable(meta) {
+        return .None
+    }
+    .Some(meta)
+}
+
+/// Registers the item.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    pack.add_item(ROOT, "mob_capturing_tool", content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: 1u16
+        durability: 0u32
+        rarity: content.RARITY_UNCOMMON
+        category: content.ITEM_PLAIN
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 1.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: content.ITEM_CONSUME_USE_ON_CLIENT
+        block_id: 0u32
+        model_id: 0u32
+        tab_id: content.CREATIVE_TAB_UNASSIGNED
+    })
+    let _t: bool = pack.add_item_tab_placement(ROOT, "mob_capturing_tool", "minecraft", "tools_and_utilities", "minecraft:lead")
+}

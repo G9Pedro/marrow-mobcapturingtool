@@ -1,0 +1,20 @@
+// Unofficial Marrow port of Mob Capturing Tool (MIT).
+// Not made by, endorsed by, or affiliated with the upstream author.
+Mod {
+    id: "mobcapturingtool"
+    name: "Mob Capturing Tool (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "An item that picks up a mob with everything it has and lets it out again. Unofficial Marrow port of Mob Capturing Tool."
+    side: .Both
+    sdk: "^0.3.18"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["G9Pedro", "Matyrobbrt (upstream)"]
+    icon: "assets/mobcapturingtool/icon.png"
+    repo: "https://github.com/G9Pedro/marrow-mobcapturingtool"
+    homepage: "https://github.com/G9Pedro/marrow-mobcapturingtool"
+    issues: "https://github.com/G9Pedro/marrow-mobcapturingtool/issues"
+    caps: [.WorldRead, .WorldWrite, .Save, .Assets]
+    hooks: [.Init, .WorldLoad, .ConfigReload, .ItemAction, .EntityInteract, .ClientEntityInteract, .Dispense, .Shutdown]
+    deps: []
+}

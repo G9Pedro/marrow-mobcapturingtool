@@ -1,0 +1,9 @@
+{
+  "item.mobcapturingtool.mob_capturing_tool": "Mob Capturing Tool",
+  "tooltip.mobcapturingtool.blacklisted": "Entities of type %s are blacklisted and cannot be captured.",
+  "tooltip.mobcapturingtool.captured_entity": "Entity: %s",
+  "tooltip.mobcapturingtool.captured_entity.health": "Health: %s",
+  "tooltip.mobcapturingtool.too_large": "This mob carries too much to fit in the tool.",
+  "tooltip.mobcapturingtool.cannot_capture": "This mob cannot be captured.",
+  "tooltip.mobcapturingtool.cannot_release": "The mob cannot be released here."
+}

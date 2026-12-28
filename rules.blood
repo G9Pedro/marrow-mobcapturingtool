@@ -1,0 +1,147 @@
+namespace mobcapturingtool
+
+// What may not be caught: the two config lists, data pack predicates and the common tag.
+
+pub const CFG_ENTITIES: str = "blacklisted_entities"
+pub const CFG_MODS: str = "blacklisted_mods"
+pub const CFG_DISPENSER: str = "enable_dispenser_behaviour"
+pub const DEFAULT_ENTITIES: str = "minecraft:ender_dragon"
+const DENY_TAG: str = "c:capturing_not_supported"
+const PREDICATE_DIR: str = "mobcapturingtool/capturing_predicate"
+
+/// Writes the settings out with their defaults, so they can be found and changed.
+pub fn write_defaults() needs { marrow.Save } {
+    if marrow.Save.cfg_get(CFG_ENTITIES, "?") == "?" {
+        marrow.Save.cfg_set(CFG_ENTITIES, DEFAULT_ENTITIES)
+    }
+    if marrow.Save.cfg_get(CFG_MODS, "?") == "?" {
+        marrow.Save.cfg_set(CFG_MODS, "")
+    }
+    if marrow.Save.cfg_get(CFG_DISPENSER, "?") == "?" {
+        marrow.Save.cfg_set(CFG_DISPENSER, "true")
+    }
+}
+
+/// Whether `word` is one of the entries of a comma separated list.
+pub fn listed(list: str, word: str) -> bool {
+    let from: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= list.len() {
+        if i == list.len() || list.byte(i) == ',' {
+            if list[from..i].trim() == word {
+                return true
+            }
+            from = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// What a predicate file says.
+@derive(Copy, Eq)
+pub enum Verdict {
+    Allow
+    Deny
+    /// Refuse what is in the tag, the default.
+    Tag
+    /// Refuse what is not in the tag.
+    NotTag
+}
+
+/// Reads a predicate file. `not` may be nested; only the names of the types matter.
+pub fn predicate(json: str) -> Verdict {
+    let nots: u32 = 0u32
+    let leaf: str = ""
+    let rest: str = json
+    while true {
+        let at: u64 = rest.find("\"type\"") catch { NotFound { .. } => break }
+        rest = rest[at + 6u64..rest.len()]
+        let open: u64 = rest.find("\"") catch { NotFound { .. } => break }
+        rest = rest[open + 1u64..rest.len()]
+        let close: u64 = rest.find("\"") catch { NotFound { .. } => break }
+        let name: str = rest[0u64..close].clone()
+        rest = rest[close + 1u64..rest.len()]
+        if name == "mobcapturingtool:not" {
+            nots += 1u32
+        } else {
+            leaf = name
+        }
+    }
+    let flip: bool = nots % 2u32 == 1u32
+    if leaf == "mobcapturingtool:true" {
+        if flip { Verdict.Deny } else { Verdict.Allow }
+    } else if leaf == "mobcapturingtool:false" {
+        if flip { Verdict.Allow } else { Verdict.Deny }
+    } else if flip {
+        Verdict.NotTag
+    } else {
+        Verdict.Tag
+    }
+}
+
+priv fn in_deny_tag(type_hash: u64) -> bool needs { marrow.Data } {
+    let tag: u64 = std.hash.xxh64(DENY_TAG, 0u64)
+    let out: [u64; 256] = [0u64; 256]
+    let n: i64 = marrow.Data.tag_entries(marrow.TAG_KIND_ENTITY_TYPE, tag, mut out)
+    let i: u64 = 0u64
+    while i.to_i64() < n && i < 256u64 {
+        if out[i] == type_hash {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn data_predicate(ns: str, path: str) -> Option<str> needs { marrow.Data } {
+    let id: str = "$ns:$PREDICATE_DIR/$path.json"
+    let buf: [u8; 1024] = [0u8; 1024]
+    // The top layer wins, as for every data pack file.
+    let top: u32 = 0u32
+    while top < 32u32 && marrow.Data.read_data_resource(marrow.DATA_DOMAIN_SERVER, id, top, mut buf) >= 0i64 {
+        top += 1u32
+    }
+    if top == 0u32 {
+        return .None
+    }
+    let n: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_SERVER, id, top - 1u32, mut buf)
+    if n <= 0i64 || n > 1024i64 {
+        return .None
+    }
+    let text: str = std.text.from_utf8_slice(buf[0u64..n.to_u64()]) catch { std.Malformed { .. } => return .None }
+    .Some(text.clone())
+}
+
+/// The settings, read once and again after a reload.
+pub struct Options {
+    /// Entity ids, separated by commas.
+    pub entities: str
+    /// Namespaces, separated by commas.
+    pub mods: str
+    /// Whether dispensers use the tool.
+    pub dispenser: bool
+}
+
+pub fn read_options() -> Options needs { marrow.Save } {
+    let entities: str = marrow.Save.cfg_get(CFG_ENTITIES, DEFAULT_ENTITIES)
+    let mods: str = marrow.Save.cfg_get(CFG_MODS, "")
+    Options { entities: entities.clone(), mods: mods.clone(), dispenser: marrow.Save.cfg_get(CFG_DISPENSER, "true") != "false" }
+}
+
+/// Whether the config, a data pack or the tag says no to this type.
+pub fn blacklisted(options: Options, id: str, type_hash: u64) -> bool needs { marrow.Data } {
+    let colon: u64 = id.find(":") catch { NotFound { .. } => 0u64 }
+    let ns: str = id[0u64..colon]
+    let path: str = id[colon + 1u64..id.len()]
+    if listed(options.entities, id) || listed(options.mods, ns) {
+        return true
+    }
+    let verdict: Verdict = if data_predicate(ns, path) is .Some(json) { predicate(json) } else { Verdict.Tag }
+    match verdict {
+        .Allow => false,
+        .Deny => true,
+        .Tag => in_deny_tag(type_hash),
+        .NotTag => !in_deny_tag(type_hash),
+    }
+}

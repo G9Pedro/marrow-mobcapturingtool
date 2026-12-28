@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    "LLL",
+    "GDG",
+    "LLL"
+  ],
+  "key": {
+    "L": "minecraft:leather",
+    "G": "minecraft:glass",
+    "D": "#c:gems/diamond"
+  },
+  "result": {
+    "id": "mobcapturingtool:mob_capturing_tool"
+  }
+}

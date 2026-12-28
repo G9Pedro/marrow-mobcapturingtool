@@ -1,0 +1,163 @@
+namespace mobcapturingtool
+
+// One pass over the SNBT the host saved a mob as. It takes the sleeping position out, reads the
+// entity id and counts what the host counts when it reads the text back, so that a mob is only
+// taken when it can be let out again.
+
+/// Most bytes of mob data one tool holds. The component patch may be 65256 bytes in all.
+pub const DATA_MAX: u64 = 64000u64
+/// Deepest nesting of compounds and lists the host reads back: 32 levels, a value counting as one.
+pub const DEPTH_MAX: u64 = 31u64
+/// Most tags the host reads.
+pub const NODES_MAX: u64 = 8192u64
+
+/// What a look at saved data found.
+pub struct Saved {
+    /// The text to keep.
+    pub data: Vec<u8>
+    /// The `id` of the entity, such as `minecraft:cow`.
+    pub id: str
+    /// Whether the mob's health is zero: it has died and dropped its things.
+    pub dead: bool
+}
+
+/// Why saved data cannot be kept.
+@derive(Copy, Eq)
+pub enum Refusal {
+    /// Too big for an item, or for the host to read back.
+    TooLarge
+    /// Text the host could not read back.
+    Unreadable
+}
+
+priv fn starts(raw: [u8], at: u64, word: str) -> bool {
+    at + word.len() <= raw.len() && std.bytes.eq(raw[at..at + word.len()], word)
+}
+
+/// The position after the string that opens at `at`, or `0` when it never closes.
+priv fn after_string(raw: [u8], at: u64) -> u64 {
+    let quote: u8 = raw[at]
+    let i: u64 = at + 1u64
+    while i < raw.len() {
+        if raw[i] == '\\' {
+            i += 2u64
+            continue
+        }
+        if raw[i] == quote {
+            return i + 1u64
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+/// A number the host's reader does not take back.
+priv fn not_finite(raw: [u8], at: u64) -> bool {
+    let i: u64 = if at < raw.len() && raw[at] == '-' { at + 1u64 } else { at }
+    starts(raw, i, "NaN") || starts(raw, i, "Infinity")
+}
+
+/// Checks `raw` and returns what to keep of it.
+pub fn inspect(raw: [u8]) -> Result<Saved, Refusal> {
+    let n: u64 = raw.len()
+    if n < 2u64 || raw[0u64] != '{' || raw[n - 1u64] != '}' {
+        return .Err(Refusal.Unreadable)
+    }
+    // One entry per open bracket: true for a list.
+    let lists: Vec<bool> = Vec.new<bool>()
+    let nodes: u64 = 1u64
+    let id: str = ""
+    let dead: bool = false
+    // The stretch taken out, `cut_from == cut_to` when there is none.
+    let cut_from: u64 = 0u64
+    let cut_to: u64 = 0u64
+    let cutting: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        let root: bool = lists.len() == 1u64
+        if root && i > 0u64 && (raw[i - 1u64] == '{' || raw[i - 1u64] == ',') {
+            if starts(raw, i, "sleeping_pos:") {
+                cutting = true
+                cut_from = i
+            }
+            if starts(raw, i, "Health:0.0f") {
+                dead = true
+            }
+            if starts(raw, i, "id:\"") {
+                let end: u64 = after_string(raw, i + 3u64)
+                if end > i + 5u64 {
+                    let name: [u8] = raw[i + 4u64..end - 1u64]
+                    id = std.text.from_utf8_slice(name) catch { std.Malformed { .. } => "" }
+                }
+            }
+        }
+        if cutting && root && (c == ',' || c == '}') {
+            cutting = false
+            cut_to = i
+            // Takes one of the two commas with it.
+            if c == ',' {
+                cut_to = i + 1u64
+            } else if cut_from > 0u64 && raw[cut_from - 1u64] == ',' {
+                cut_from -= 1u64
+            }
+        }
+        if c == '"' || c == '\'' {
+            i = after_string(raw, i)
+            if i == 0u64 {
+                return .Err(Refusal.Unreadable)
+            }
+            continue
+        }
+        if c == '{' || c == '[' {
+            if lists.len() >= DEPTH_MAX {
+                return .Err(Refusal.TooLarge)
+            }
+            let array: bool = c == '[' && i + 2u64 < n && raw[i + 2u64] == ';'
+            if array {
+                while i < n && raw[i] != ']' {
+                    i += 1u64
+                }
+                i += 1u64
+                continue
+            }
+            lists.push(c == '[')
+            if c == '[' && i + 1u64 < n && raw[i + 1u64] != ']' {
+                nodes += 1u64
+                if not_finite(raw, i + 1u64) {
+                    return .Err(Refusal.Unreadable)
+                }
+            }
+        } else if c == '}' || c == ']' {
+            if lists.len() == 0u64 {
+                return .Err(Refusal.Unreadable)
+            }
+            let _open: bool = lists.pop() ?? false
+        } else if c == ':' {
+            nodes += 1u64
+            if not_finite(raw, i + 1u64) {
+                return .Err(Refusal.Unreadable)
+            }
+        } else if c == ',' && lists.len() > 0u64 && lists[lists.len() - 1u64] {
+            nodes += 1u64
+            if not_finite(raw, i + 1u64) {
+                return .Err(Refusal.Unreadable)
+            }
+        }
+        i += 1u64
+    }
+    if lists.len() != 0u64 || id.is_empty() {
+        return .Err(Refusal.Unreadable)
+    }
+    let kept: u64 = n - (cut_to - cut_from)
+    if kept > DATA_MAX || nodes > NODES_MAX {
+        return .Err(Refusal.TooLarge)
+    }
+    let data: Vec<u8> = Vec.new<u8>()
+    for k in 0u64..n {
+        if k < cut_from || k >= cut_to {
+            data.push(raw[k])
+        }
+    }
+    .Ok(Saved { data: move data, id: move id, dead: dead })
+}

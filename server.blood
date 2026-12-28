@@ -1,0 +1,354 @@
+namespace mobcapturingtool
+
+// Catching and letting out. The order is the whole point: a mob is removed only after the item
+// that holds it has been written and read back, and the tool is emptied only after the mob is in
+// the world.
+
+const SAVE_MAX: u64 = 65536u64
+const OFFHAND: u16 = 40u16
+const ADVENTURE: u8 = 2u8
+const SPECTATOR: u8 = 3u8
+/// Remembered caught entity ids.
+const CLAIMS: u64 = 256u64
+
+priv struct Server {
+    /// Entities already taken into a tool. Their removal may still be on its way to the host,
+    /// so they must not be taken a second time.
+    taken: Vec<u64>
+    next: u64
+    options: Option<Options>
+}
+
+priv fn server_new() -> std.Box<Server> {
+    std.Box.new<Server>(Server { taken: Vec.new<u64>(), next: 0u64, options: .None })
+}
+
+priv fn claim_server() -> Option<marrow.StateLease<std.Box<Server>>> needs { marrow.Core } {
+    marrow.state_claim_server<std.Box<Server>>() { server_new() }
+}
+
+/// Forgets the caught ids, which start again in every world.
+pub fn reset_state() needs { marrow.Core } {
+    marrow.state_drop_server<std.Box<Server>>()
+}
+
+/// Whether the settings refuse this type, or with `id` empty whether dispensers are on.
+priv fn check_options(id: str, type_hash: u64) -> bool needs { marrow.Core, marrow.Save, marrow.Data } {
+    let .Some(lease) = claim_server() else { return !id.is_empty() }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    if v[0u64].options.is_none() {
+        v[0u64].options = .Some(read_options())
+    }
+    if v[0u64].options is .Some(o) {
+        if id.is_empty() { o.dispenser } else { blacklisted(o, id, type_hash) }
+    } else {
+        !id.is_empty()
+    }
+}
+
+pub fn on_config_reload() needs { marrow.Core } {
+    let .Some(lease) = claim_server() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    v[0u64].options = .None
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    reset_state()
+}
+
+priv fn is_taken(entity: ai.EntityId) -> bool needs { marrow.Core } {
+    let .Some(lease) = claim_server() else { return true }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    for i in 0u64..v[0u64].taken.len() {
+        if v[0u64].taken[i] == entity.bits {
+            return true
+        }
+    }
+    false
+}
+
+priv fn take(entity: ai.EntityId) needs { marrow.Core } {
+    let .Some(lease) = claim_server() else { return }
+    defer marrow.state_release<std.Box<Server>>(move lease)
+    let v: [Server] = std.Box.view_of_mut<Server>(mut lease.value)
+    if v[0u64].taken.len() < CLAIMS {
+        v[0u64].taken.push(entity.bits)
+        return
+    }
+    let at: u64 = v[0u64].next % CLAIMS
+    v[0u64].taken[at] = entity.bits
+    v[0u64].next += 1u64
+}
+
+priv fn tell(player: u32, key: str, arg: str) needs { marrow.WorldWrite } {
+    let with: str = if arg.is_empty() { "" } else { ",\"with\":[{\"text\":\"$arg\",\"color\":\"gold\"}]" }
+    let _: bool = marrow.WorldWrite.send_player_message(
+        player, marrow.MSG_KIND_ACTIONBAR | marrow.MSG_FLAG_JSON, "{\"translate\":\"$key\"$with}",
+    )
+}
+
+/// A mob that is safely written into item components and still in the world.
+pub struct Catch {
+    /// Components of the filled tool.
+    pub meta: u32
+}
+
+/// Writes `target` into the components of a tool whose components are `base`. Nothing in the
+/// world changes. `player` is told why not, and is `0` for a dispenser.
+pub fn prepare(target: ai.EntityId, base: u32, player: u32) -> Option<Catch> needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
+    let .Some(info) = marrow.WorldRead.entity_get(target) else { return .None }
+    let player_type: u64 = std.hash.xxh64("minecraft:player", 0u64)
+    if (info.flags & marrow.ENTITY_FLAG_LIVING) == 0u32 || (info.flags & marrow.ENTITY_FLAG_DEAD) != 0u32
+        || info.type_hash == player_type || is_taken(target) {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(SAVE_MAX, 0u8)
+    // Passengers get off and stay in the world, so they must not be in the data as well.
+    let flags: u32 = marrow.ENTITY_SAVE_STRIP_PASSENGERS | marrow.ENTITY_SAVE_STRIP_UUID | marrow.ENTITY_SAVE_STRIP_POS
+    let n: i64 = marrow.WorldRead.entity_save_nbt(target, flags, mut buf.view_of_mut())
+    if n <= 0i64 {
+        // More than the host hands out, or an entity that is never saved.
+        if player != 0u32 {
+            tell(player, "tooltip.mobcapturingtool.cannot_capture", "")
+        }
+        return .None
+    }
+    if n.to_u64() > SAVE_MAX {
+        if player != 0u32 {
+            tell(player, "tooltip.mobcapturingtool.too_large", "")
+        }
+        return .None
+    }
+    let saved: Saved = match inspect(buf.view_of()[0u64..n.to_u64()]) {
+        .Ok(s) => move s,
+        .Err(why) => {
+            if player != 0u32 {
+                let key: str = if why == Refusal.TooLarge { "tooltip.mobcapturingtool.too_large" } else { "tooltip.mobcapturingtool.cannot_capture" }
+                tell(player, key, "")
+            }
+            return .None
+        },
+    }
+    // The dead flag above can be a tick old; the saved health is not. A chest animal that just
+    // died has dropped its things and still has them in its data.
+    if saved.dead {
+        return .None
+    }
+    let id: str = saved.id.clone()
+    if std.hash.xxh64(id, 0u64) != info.type_hash {
+        return .None
+    }
+    if check_options(id, info.type_hash) {
+        if player != 0u32 {
+            tell(player, "tooltip.mobcapturingtool.blacklisted", id)
+        }
+        return .None
+    }
+    let data: Vec<u8> = Vec.new<u8>()
+    for i in 0u64..saved.data.len() {
+        data.push(saved.data[i])
+    }
+    let .Some(meta) = filled_meta(base, Caught { id: id.clone(), health: info.health, data: move data }) else {
+        if player != 0u32 {
+            tell(player, "tooltip.mobcapturingtool.too_large", "")
+        }
+        return .None
+    }
+    .Some(Catch { meta: meta })
+}
+
+priv fn tool_stack(meta: u32) -> marrow.StackHandle {
+    marrow.StackHandle { key: resource.key_from_bits(tool_hash()), amount: 1i64, aux_val: meta.to_u64() }
+}
+
+priv fn hand_slot(player: u32, hand: u8) -> u16 needs { marrow.WorldRead } {
+    if hand == 1u8 {
+        OFFHAND
+    } else {
+        marrow.WorldRead.player_selected_slot(player.to_u64()).to_u16()
+    }
+}
+
+priv fn spectator(player: u32) -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.player_vitals(player) is .Some(v) && v.game_mode == SPECTATOR
+}
+
+/// Right click on a living entity with the tool.
+priv fn click_entity(ev: marrow.EntityInteractEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
+    if ev.item_hash != tool_hash() || ev.player_id == 0u32 || spectator(ev.player_id) {
+        return
+    }
+    let .Some(info) = marrow.WorldRead.entity_get(ev.target_id) else { return }
+    if (info.flags & marrow.ENTITY_FLAG_LIVING) == 0u32 || info.type_hash == std.hash.xxh64("minecraft:player", 0u64) {
+        return
+    }
+    // As upstream, the click is used up whether or not the mob can be caught: no trading, no mounting.
+    marrow.Core.cancel_event()
+    // Spawn protection and the world border cover taking a mob as they cover its blocks.
+    let bx: i32 = std.f64.floor(info.pos.x).to_i32()
+    let by: i32 = std.f64.floor(info.pos.y).to_i32()
+    let bz: i32 = std.f64.floor(info.pos.z).to_i32()
+    if !marrow.WorldRead.player_may_interact(ev.player_id, info.dim, bx, by, bz) {
+        return
+    }
+    let slot: u16 = hand_slot(ev.player_id, ev.hand)
+    let held: marrow.StackHandle = marrow.WorldRead.player_slot_get(ev.player_id, slot)
+    if marrow.stack_handle_is_empty(held) || held.key.bits != tool_hash() || held.amount != 1i64 {
+        return
+    }
+    let base: u32 = (held.aux_val & 0xFFFF_FFFFu64).to_u32()
+    if caught(base).is_some() {
+        return
+    }
+    let .Some(found) = prepare(ev.target_id, base, ev.player_id) else { return }
+    if !marrow.WorldWrite.set_player_slot(ev.player_id, slot, tool_stack(found.meta)) {
+        return
+    }
+    if !marrow.WorldWrite.entity_despawn(ev.target_id) {
+        let _: bool = marrow.WorldWrite.set_player_slot(ev.player_id, slot, held)
+        return
+    }
+    take(ev.target_id)
+    let _s: bool = marrow.WorldWrite.player_swing(ev.player_id, ev.hand)
+}
+
+/// Lets `held` out with its feet in the middle of the block at `(x, y, z)`. Returns `true` when
+/// the mob is in the world.
+priv fn spawn_caught(dim: i32, x: i32, y: i32, z: i32, held: Caught) -> ai.EntityId needs { marrow.WorldWrite } {
+    let text: str = std.text.from_utf8_slice(held.data.view_of()) catch { std.Malformed { .. } => return ai.ENTITY_NULL }
+    let pos: marrow.Vec3d = marrow.Vec3d { x: x.to_f64() + 0.5f64, y: y.to_f64(), z: z.to_f64() + 0.5f64 }
+    marrow.WorldWrite.spawn_entity_nbt_now(dim, pos, std.hash.xxh64(held.id, 0u64), text)
+}
+
+priv fn step(face: u8) -> (i32, i32, i32) {
+    match face {
+        0u8 => (0i32, -1i32, 0i32),
+        1u8 => (0i32, 1i32, 0i32),
+        2u8 => (0i32, 0i32, -1i32),
+        3u8 => (0i32, 0i32, 1i32),
+        4u8 => (-1i32, 0i32, 0i32),
+        _ => (1i32, 0i32, 0i32),
+    }
+}
+
+/// Right click on a block with a filled tool.
+priv fn use_on_block() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.item_hash != tool_hash() || ev.player_id == 0u32 || ev.face > 5u8 || !marrow.event_is_plain_item_use(ev) {
+        return
+    }
+    if marrow.WorldRead.player_vitals(ev.player_id) is .Some(v) && (v.game_mode == SPECTATOR || v.game_mode == ADVENTURE) {
+        return
+    }
+    let slot: u16 = hand_slot(ev.player_id, ev.hand)
+    let held: marrow.StackHandle = marrow.WorldRead.player_slot_get(ev.player_id, slot)
+    if marrow.stack_handle_is_empty(held) || held.key.bits != tool_hash() || held.amount != 1i64 {
+        return
+    }
+    let meta: u32 = (held.aux_val & 0xFFFF_FFFFu64).to_u32()
+    let .Some(inside) = caught(meta) else { return }
+    // A filled tool uses the click up, also when nothing comes out: otherwise a second filled tool
+    // in the off hand would answer the same click.
+    marrow.Core.cancel_event()
+    let d: (i32, i32, i32) = step(ev.face)
+    let x: i32 = ev.x + d.0
+    let y: i32 = ev.y + d.1
+    let z: i32 = ev.z + d.2
+    if !marrow.WorldRead.player_may_interact(ev.player_id, ev.dim, x, y, z) {
+        return
+    }
+    // Made first, so that nothing can stop the tool being emptied once the mob is out.
+    let .Some(empty) = emptied_meta(meta) else { return }
+    let out: ai.EntityId = spawn_caught(ev.dim, x, y, z, inside)
+    if out.bits == 0u64 {
+        tell(ev.player_id, "tooltip.mobcapturingtool.cannot_release", "")
+        return
+    }
+    if !marrow.WorldWrite.set_player_slot(ev.player_id, slot, tool_stack(empty)) {
+        let _: bool = marrow.WorldWrite.entity_despawn(out)
+    }
+}
+
+/// A dispenser with the tool: lets the mob out two blocks ahead, or catches the one in front.
+priv fn dispense(ev: marrow.DispenseEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
+    if ev.item_hash != tool_hash() || ev.is_dropper {
+        return
+    }
+    // The tool never falls out of a dispenser.
+    marrow.Core.cancel_event()
+    if ev.count != 1u32 || !check_options("", 0u64) {
+        return
+    }
+    let d: (i32, i32, i32) = step(ev.facing)
+    let x: i32 = ev.x + d.0
+    let y: i32 = ev.y + d.1
+    let z: i32 = ev.z + d.2
+    if caught(ev.meta_id) is .Some(inside) {
+        let .Some(empty) = emptied_meta(ev.meta_id) else { return }
+        let out: ai.EntityId = spawn_caught(ev.dim, x + d.0, y + d.1, z + d.2, inside)
+        if out.bits != 0u64 && !marrow.WorldWrite.dispense_set_result(tool_hash(), empty, 1u32) {
+            let _: bool = marrow.WorldWrite.entity_despawn(out)
+        }
+        return
+    }
+    let near: [ai.EntityId; 32] = [ai.ENTITY_NULL; 32]
+    let low: marrow.Vec3d = marrow.Vec3d { x: x.to_f64(), y: y.to_f64(), z: z.to_f64() }
+    let high: marrow.Vec3d = marrow.Vec3d { x: low.x + 1.0f64, y: low.y + 1.0f64, z: low.z + 1.0f64 }
+    let found: u32 = marrow.WorldRead.entity_query_box(ev.dim, low, high, mut near)
+    for i in 0u64..found.to_u64() {
+        if i >= 32u64 {
+            break
+        }
+        let target: ai.EntityId = near[i]
+        if prepare(target, ev.meta_id, 0u32) is .Some(c) {
+            if !marrow.WorldWrite.dispense_set_result(tool_hash(), c.meta, 1u32) {
+                return
+            }
+            // A dispenser's removal reaches the host only later in the tick. Until then nothing
+            // may hurt the mob, or it would die, drop its things and still be in the tool.
+            let _f: bool = marrow.WorldWrite.entity_merge_nbt(target, "{Invulnerable:1b,NoAI:1b,NoGravity:1b}")
+            if !marrow.WorldWrite.entity_despawn(target) {
+                let _u: bool = marrow.WorldWrite.entity_merge_nbt(target, "{Invulnerable:0b,NoAI:0b,NoGravity:0b}")
+                let _r: bool = marrow.WorldWrite.dispense_set_result(tool_hash(), ev.meta_id, 1u32)
+                return
+            }
+            take(target)
+            return
+        }
+    }
+}
+
+pub fn on_init() needs { marrow.Save } {
+    write_defaults()
+}
+
+pub fn on_world_load() needs { marrow.Core } {
+    reset_state()
+}
+
+pub fn on_entity_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
+    let .Some(ev) = marrow.WorldRead.entity_interact_event() else { return }
+    click_entity(ev)
+}
+
+/// Keeps the client from mounting or opening what the server is about to catch.
+pub fn on_client_entity_interact(ev: marrow.EntityInteractEvent) needs { marrow.Core, marrow.WorldRead } {
+    if ev.item_hash != tool_hash() || spectator(ev.player_id) {
+        return
+    }
+    let .Some(info) = marrow.WorldRead.entity_get(ev.target_id) else { return }
+    if (info.flags & marrow.ENTITY_FLAG_LIVING) != 0u32 && info.type_hash != std.hash.xxh64("minecraft:player", 0u64) {
+        marrow.Core.cancel_event()
+    }
+}
+
+pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    use_on_block()
+}
+
+pub fn on_dispense(ev: marrow.DispenseEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Data } {
+    dispense(ev)
+}
